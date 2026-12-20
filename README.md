@@ -13,11 +13,18 @@
   <img src="https://img.shields.io/badge/Platform-Linux%20(X11)-34d399.svg" alt="Linux X11" />
   <img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6.svg" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Languages-English%20%7C%20Tamil%20%7C%20Tanglish-059669.svg" alt="Languages" />
+  <a href="https://lnkd.in/p/gba9muTC"><img src="https://img.shields.io/badge/Demo-Watch%20Video-0a66c2.svg?logo=linkedin" alt="Watch Demo Video" /></a>
 </p>
 
 ---
 
 **Greeny** lets you control your entire Linux desktop hands-free by voice — gliding your real mouse cursor smoothly across tabs, buttons, terminals, and browsers while seeing your live screen in real time.
+
+## 🎥 Live Demo
+
+[![Watch Greeny Live Demo on LinkedIn](https://img.shields.io/badge/%E2%96%B6%EF%B8%8F%20Watch%20Greeny%20Live%20Demo-LinkedIn%20Video-0a66c2?style=for-the-badge&logo=linkedin)](https://lnkd.in/p/gba9muTC)
+
+👉 **[Watch Greeny controlling a real Linux desktop by voice (Demo Video)](https://lnkd.in/p/gba9muTC)**
 
 ## ✨ Highlights
 
