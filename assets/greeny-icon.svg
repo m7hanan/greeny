@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ecfdf5" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#34d399" stop-opacity="0.75"/>
+      <stop offset="78%" stop-color="#10b981" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orb" cx="40%" cy="38%" r="58%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="32%" stop-color="#d1fae5"/>
+      <stop offset="68%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#065f46"/>
+    </radialGradient>
+    <radialGradient id="core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+      <stop offset="55%" stop-color="#ecfdf5" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="#07111d"/>
+  <circle cx="64" cy="64" r="54" fill="url(#aura)"/>
+  <circle cx="64" cy="64" r="36" fill="url(#orb)"/>
+  <circle cx="64" cy="64" r="20" fill="url(#core)"/>
+</svg>

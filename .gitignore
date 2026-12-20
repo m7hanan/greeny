@@ -1,0 +1,24 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Runtime artifacts, logs, & media
+*.log
+*.wav
+*.mp3
+*.jpg
+*.jpeg
+*.png
+telemetry.jsonl
+config.json
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+*~
