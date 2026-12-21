@@ -265,3 +265,20 @@ def test_v11_local_hsv_popup_color_swatch_detector():
     assert 1810 <= gx <= 1860 and 400 <= gy <= 450
 
 
+def test_v111_local_canvas_visual_object_tracker():
+    from PIL import Image, ImageDraw
+    from desktop_control import LinuxDesktopController
+
+    img = Image.new("RGB", (1920, 1080), (245, 245, 248))
+    draw = ImageDraw.Draw(img)
+    # Draw a green circle at center (900, 500) radius 150 -> [750..1050, 350..650]
+    draw.ellipse([(750, 350), (1050, 650)], fill=(25, 200, 90))
+    objs = LinuxDesktopController.detect_canvas_visual_objects(img)
+    assert any("green circle" in o for o in objs), f"Expected green circle in {objs}"
+    green_obj = next(o for o in objs if "green circle" in o)
+    coords = green_obj.split("@(")[1].split(")")[0]
+    cx, cy = map(int, coords.split(","))
+    assert 870 <= cx <= 930 and 470 <= cy <= 530
+
+
+

@@ -66,6 +66,8 @@ def _parse_voice_tag(raw_reply: str) -> tuple[str, bool | None]:
 class PersistentAgySession:
     """Keeps ONE warm persistent streaming `agy` process alive using the minimal `greeny-desktop` agent."""
 
+    MAX_WARM_TURNS = 12  # Recycle warm session cleanly after 12 turns to prevent 25k-token slowdown!
+
     def __init__(self, agy_bin: str, config: GreenyConfig) -> None:
         self.agy_bin = agy_bin
         self.config = config
@@ -73,6 +75,7 @@ class PersistentAgySession:
         self._lock = threading.Lock()
         self._primed = False
         self._cancelled = False
+        self._turn_count = 0
         self._stdout_buf = b""
         self._stderr_tail: deque[str] = deque(maxlen=40)
         self.conversation_id: str | None = None
@@ -165,6 +168,7 @@ class PersistentAgySession:
         )
         self._proc = proc
         self._primed = False
+        self._turn_count = 0
 
         if proc.stderr is not None:
             threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True, name="AgyStderrDrain").start()
@@ -283,7 +287,23 @@ class PersistentAgySession:
                 self._stop_locked()
                 raise RuntimeError(f"Antigravity stream ended unexpectedly: {err_msg or 'no result'}")
 
+            self._turn_count += 1
+            if self._turn_count >= self.MAX_WARM_TURNS:
+                # Recycle cleanly on background thread after returning so next command stays fast (~6k tokens)!
+                threading.Thread(target=self.recycle_warm, daemon=True, name="AgyRecycle").start()
+
             return final_text or "".join(streamed_chunks).strip() or "[SILENT] Done."
+
+    def recycle_warm(self) -> None:
+        """Stop bloated >12-turn session and immediately pre-warm a fresh lean session in the background."""
+        with self._lock:
+            if self._turn_count < self.MAX_WARM_TURNS:
+                return
+            self._stop_locked()
+            try:
+                self._start_locked()
+            except Exception:
+                pass
 
     def cancel(self) -> None:
         """Retire current stream cleanly on cancel (SIGKILL fallback so self._lock NEVER deadlocks!)."""

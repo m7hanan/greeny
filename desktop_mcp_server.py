@@ -100,53 +100,74 @@ def _post_action_live_digest(
     before_thumb=None,
     region: tuple[int, int, int, int] | None = None,
 ) -> CallToolResult:
-    """Fast local delta perception after an action: saves fresh FastImage + runs regional OCR & HSV color detection!
+    """Sub-350ms local delta perception after an action (NEVER triggers slow 4.5s full-screen OCR!).
 
-    Returns exact newly-appeared clickable text/button coordinates AND vivid popup color swatches directly
-    in TextContent (~220ms local CPU) so the AI often acts on Turn 2 with ZERO extra read_file round-trips!
+    Computes exact changed bounding box, runs fast regional OCR ONLY on small/medium changed areas
+    (<40% of screen -> ~180ms), runs 10ms HSV popup color-swatch detection, and saves fresh FastImage!
     """
     try:
         cap = desktop.capture_fast_inline_jpeg(region=region)
         sw, sh = cap["screen_width"], cap["screen_height"]
         parts = [
             summary_text,
-            f"[Active: {cap['active_window']} | Cursor: ({cap['cursor_x']},{cap['cursor_y']}) | FastImage: {LIVE_SCREEN_FAST_JPG} (1280p ruled, exact 0..{sw}x0..{sh})]",
+            f"[Active: {cap['active_window']} | Cursor: ({cap['cursor_x']},{cap['cursor_y']}) | FastImage: {LIVE_SCREEN_FAST_JPG} (exact 0..{sw}x0..{sh})]",
         ]
 
-        # Compute exact changed bounding box if before_thumb was provided
         dirty_rect = region
         if dirty_rect is None and before_thumb is not None:
             after_thumb, _, _ = desktop.grab_thumb()
-            dirty_rect, _n = LiveScreenWatcher._compute_dirty_rect(before_thumb, after_thumb, sw, sh, min_pixels=100)
+            dirty_rect, _n = LiveScreenWatcher._compute_dirty_rect(before_thumb, after_thumb, sw, sh, min_pixels=95)
 
         if dirty_rect is not None:
             x1, y1, x2, y2 = dirty_rect
             parts.append(f"CHANGED_REGION: ({x1},{y1})-({x2},{y2})")
             area_ratio = ((x2 - x1) * (y2 - y1)) / max(1, sw * sh)
-            # Fast regional OCR on newly appeared menu/results (~180-300ms)
-            elems = _local_watcher.scan_once(save_image=False, dirty_rect=dirty_rect if area_ratio < 0.6 else None)
-            in_region = [e for e in elems if (x1 - 20) <= e.x <= (x2 + 20) and (y1 - 20) <= e.y <= (y2 + 20)][:22]
-            if in_region:
-                parts.append("NEW_ELEMENTS: " + " | ".join(f'"{e.text[:34]}"@({e.x},{e.y})' for e in in_region))
-            # If a popup/palette/toolbar appeared (<45% screen), also detect vivid color swatch coordinates (~10ms!)
-            if area_ratio < 0.45:
-                import mss
-                from PIL import Image
 
-                with mss.MSS() as sct:
-                    shot = sct.grab(sct.monitors[1])
-                    full_img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            import mss
+            from PIL import Image
+
+            with mss.MSS() as sct:
+                shot = sct.grab(sct.monitors[1])
+                full_img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+            # Run direct regional crop OCR ONLY when changed area is compact (<42% screen -> ~180-300ms!)
+            # Never call full-screen scan_once() synchronously inside a click tool!
+            if area_ratio < 0.42:
+                crop = full_img.crop((x1, y1, x2, y2))
+                cw, ch = crop.size
+                if cw > 960:
+                    sc = cw / 960.0
+                    crop_in = crop.resize((960, max(1, int(ch / sc))), Image.Resampling.BILINEAR)
+                    in_region = _local_watcher._run_ocr_on_crop(crop_in, x1, y1, sc, sc, sw, sh)
+                else:
+                    in_region = _local_watcher._run_ocr_on_crop(crop, x1, y1, 1.0, 1.0, sw, sh)
+                if in_region:
+                    parts.append("NEW_ELEMENTS: " + " | ".join(f'"{e.text[:34]}"@({e.x},{e.y})' for e in in_region[:20]))
+
+                # 10ms local HSV vivid color-swatch detector for opened palettes/dropdowns!
                 colors = desktop.detect_vivid_colors_in_region(full_img, dirty_rect)
                 if colors:
                     parts.append("POPUP_COLORS: " + ", ".join(colors))
+            else:
+                # For large page loads (e.g. YouTube results), grab top results band only (fast ~240ms!)
+                band_y1, band_y2 = min(130, sh), min(760, sh)
+                band = full_img.crop((0, band_y1, sw, band_y2))
+                sc = sw / 960.0 if sw > 960 else 1.0
+                band_in = band.resize((960, max(1, int((band_y2 - band_y1) / sc))), Image.Resampling.BILINEAR) if sc > 1.0 else band
+                band_els = _local_watcher._run_ocr_on_crop(band_in, 0, band_y1, sc, sc, sw, sh)
+                if band_els:
+                    parts.append("NEW_ELEMENTS: " + " | ".join(f'"{e.text[:36]}"@({e.x},{e.y})' for e in band_els[:22]))
+
+            # Also include instant local visual objects/shapes on canvas (~10ms!)
+            v_objs = desktop.detect_canvas_visual_objects(full_img)
+            if v_objs:
+                parts.append("VISUAL_OBJECTS: " + " | ".join(v_objs))
         else:
-            # Refresh full screen map lightly if no delta baseline was given
-            snap = _local_watcher.get_snapshot()
-            if snap["age_sec"] > 2.5 or not snap["elements"]:
-                _local_watcher.scan_once(save_image=False)
-            top_els = _local_watcher.get_snapshot()["elements"][:20]
+            # Read already-warm shared live_screen_map.json from the daemon (<1ms!) instead of re-OCRing!
+            data = _load_or_scan_map(force_refresh=False)
+            top_els = data.get("elements", [])[:18]
             if top_els:
-                parts.append("VISIBLE: " + " | ".join(f'"{e.text[:30]}"@({e.x},{e.y})' for e in top_els))
+                parts.append("VISIBLE: " + " | ".join(f'"{e["text"][:30]}"@({e["x"]},{e["y"]})' for e in top_els))
 
         return CallToolResult(content=[TextContent(type="text", text="\n".join(parts))])
     except Exception:
@@ -265,13 +286,19 @@ def list_windows() -> str:
 
 
 @mcp.tool()
-def focus_window(query: str) -> str:
-    return _act("focus_window", {"query": query}, fallback_fn=lambda: desktop.focus_window(query=query))
+def focus_window(query: str = "", title: str = "") -> str:
+    q = (query or title).strip()
+    if not q:
+        return "ERROR: Provide window query/title."
+    return _act("focus_window", {"query": q}, fallback_fn=lambda: desktop.focus_window(query=q))
 
 
 @mcp.tool()
-def close_window(query: str) -> str:
-    return _act("close_window", {"query": query}, fallback_fn=lambda: desktop.close_window(query=query))
+def close_window(query: str = "", title: str = "") -> str:
+    q = (query or title).strip()
+    if not q:
+        return "ERROR: Provide window query/title."
+    return _act("close_window", {"query": q}, fallback_fn=lambda: desktop.close_window(query=q))
 
 
 @mcp.tool()

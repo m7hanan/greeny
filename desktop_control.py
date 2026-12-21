@@ -80,7 +80,12 @@ class LinuxDesktopController:
         "spotify": ("cmd", "spotify"),
         "vlc": ("cmd", "vlc"),
         "libreoffice": ("cmd", "libreoffice"),
+        "libreoffice draw": ("cmd", "libreoffice --draw"),
+        "libreoffice --draw": ("cmd", "libreoffice --draw"),
+        "draw": ("cmd", "libreoffice --draw"),
+        "drawing": ("cmd", "libreoffice --draw"),
         "writer": ("cmd", "libreoffice --writer"),
+        "impress": ("cmd", "libreoffice --impress"),
         "youtube": ("url", "https://www.youtube.com"),
         "gmail": ("url", "https://mail.google.com"),
         "whatsapp": ("url", "https://web.whatsapp.com"),
@@ -392,6 +397,73 @@ class LinuxDesktopController:
                 found.append(f"{cname}@({cx},{cy})")
         return found
 
+    @staticmethod
+    def detect_canvas_visual_objects(img: Image.Image) -> list[str]:
+        """Continuously detect prominent colored shapes/objects (circles, boxes, blobs) in workspace (~10ms CPU)."""
+        try:
+            import cv2
+            import numpy as np
+        except Exception:
+            return []
+
+        sw, sh = img.size
+        # Focus on main workspace canvas (exclude top menu/tabs and outer narrow toolbars)
+        x0, y0 = int(sw * 0.12), int(sh * 0.14)
+        x1, y1 = int(sw * 0.82), int(sh * 0.92)
+        crop = img.crop((x0, y0, x1, y1))
+        cw, ch = crop.size
+        if cw < 64 or ch < 64:
+            return []
+
+        scale = max(1.0, cw / 320.0)
+        dw, dh = max(1, int(cw / scale)), max(1, int(ch / scale))
+        small_rgb = np.array(crop.resize((dw, dh), Image.Resampling.NEAREST), dtype=np.uint8)
+        hsv = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2HSV)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+        # OpenCV HSV: H in [0..179] (0=red, 22=yellow, 60=green, 90=cyan, 120=blue, 150=magenta)
+        vivid = (s_ch >= 85) & (v_ch >= 70)
+        color_masks = [
+            ("red", ((h_ch <= 8) | (h_ch >= 170)) & vivid),
+            ("orange", (h_ch >= 9) & (h_ch <= 19) & vivid),
+            ("yellow", (h_ch >= 20) & (h_ch <= 34) & vivid),
+            ("green", (h_ch >= 35) & (h_ch <= 80) & vivid),
+            ("cyan", (h_ch >= 81) & (h_ch <= 102) & vivid),
+            ("blue", (h_ch >= 103) & (h_ch <= 132) & vivid),
+            ("purple", (h_ch >= 133) & (h_ch <= 169) & vivid),
+        ]
+
+        results: list[tuple[int, str]] = []
+        min_area = max(90, int((dw * dh) * 0.008))
+        max_area = int((dw * dh) * 0.55)
+        for cname, mask in color_masks:
+            m_u8 = (mask.astype(np.uint8)) * 255
+            contours, _ = cv2.findContours(m_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in contours:
+                area = cv2.contourArea(cnt)
+                if not (min_area <= area <= max_area):
+                    continue
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                perim = max(1.0, cv2.arcLength(cnt, True))
+                circ = 4.0 * 3.14159 * area / (perim * perim)
+                aspect = bw / max(1.0, float(bh))
+                if circ >= 0.68 and 0.7 <= aspect <= 1.4:
+                    shape = "circle"
+                elif circ >= 0.55:
+                    shape = "oval/rounded"
+                else:
+                    shape = "shape"
+                rx1 = int(x0 + bx * scale)
+                ry1 = int(y0 + by * scale)
+                rx2 = int(x0 + (bx + bw) * scale)
+                ry2 = int(y0 + (by + bh) * scale)
+                rcx = (rx1 + rx2) // 2
+                rcy = (ry1 + ry2) // 2
+                results.append((int(area), f"{cname} {shape}@({rcx},{rcy})[{rx1}..{rx2},{ry1}..{ry2}]"))
+
+        results.sort(key=lambda pair: -pair[0])
+        return [desc for _, desc in results[:6]]
+
     def wait_for_screen_change(self, timeout: float = 3.0, settle_sec: float = 0.25) -> str:
         """Dynamically wait until screen pixels visibly change & settle (kills slow blind sleeps!)."""
         import numpy as np
@@ -652,10 +724,10 @@ class LinuxDesktopController:
             elif op == "drag":
                 logs.append(
                     self.mouse_drag(
-                        int(step["start_x"]),
-                        int(step["start_y"]),
-                        int(step["end_x"]),
-                        int(step["end_y"]),
+                        int(step.get("start_x", step.get("from_x", step.get("x1")))),
+                        int(step.get("start_y", step.get("from_y", step.get("y1")))),
+                        int(step.get("end_x", step.get("to_x", step.get("x2")))),
+                        int(step.get("end_y", step.get("to_y", step.get("y2")))),
                     )
                 )
             elif op == "scroll":
@@ -956,6 +1028,13 @@ class LinuxDesktopController:
             subprocess.Popen([binary], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             self._raise_matching_window_soon(key, 0.40)
             return f"Launched '{binary}'."
+
+        # Support commands passed with flags (e.g. "libreoffice --draw", "code --new-window")
+        parts = key.split()
+        if len(parts) >= 2 and shutil.which(parts[0]):
+            subprocess.Popen(app_name.strip(), shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            self._raise_matching_window_soon(parts[0], 0.50)
+            return f"Launched '{app_name}'."
 
         for ddir in (
             Path("/usr/share/applications"),

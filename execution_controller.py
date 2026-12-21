@@ -253,7 +253,14 @@ class ExecutionController:
                 elif sop == "move":
                     logs.append(str(self._dispatch_locked("mouse_move", step, task_id, expected_window)))
                 elif sop == "drag":
-                    logs.append(str(self._dispatch_locked("mouse_drag", step, task_id, expected_window)))
+                    norm_drag = {
+                        "start_x": step.get("start_x", step.get("from_x", step.get("x1"))),
+                        "start_y": step.get("start_y", step.get("from_y", step.get("y1"))),
+                        "end_x": step.get("end_x", step.get("to_x", step.get("x2"))),
+                        "end_y": step.get("end_y", step.get("to_y", step.get("y2"))),
+                        "button": step.get("button", "left"),
+                    }
+                    logs.append(str(self._dispatch_locked("mouse_drag", norm_drag, task_id, expected_window)))
                 elif sop == "scroll":
                     logs.append(str(self._dispatch_locked("mouse_scroll", step, task_id, expected_window)))
                 elif sop == "type":

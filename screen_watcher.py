@@ -151,6 +151,7 @@ class LiveScreenWatcher:
         self._last_thumb: np.ndarray | None = None
         self._excluded_rects: list[tuple[int, int, int, int]] = []  # (x, y, w, h) of Greeny orb/halo
         self._change_timeline: deque[tuple[float, str]] = deque(maxlen=6)
+        self._visual_objects: list[str] = []
         self._running = False
 
     def set_excluded_rects(self, rects: list[tuple[int, int, int, int]]) -> None:
@@ -413,6 +414,14 @@ class LiveScreenWatcher:
         ruled_fast.save(tmp_fast, format="JPEG", quality=78)
         tmp_fast.replace(LIVE_SCREEN_FAST_JPG)
         self._last_frame_ts = time.monotonic()
+        try:
+            from desktop_control import LinuxDesktopController
+
+            objs = LinuxDesktopController.detect_canvas_visual_objects(img)
+            with self._lock:
+                self._visual_objects = objs
+        except Exception:
+            pass
 
     def ensure_fresh_frame(self, max_age_sec: float = 0.45) -> Path:
         """Guarantee live_screen_fast.jpg & live_screen.jpg are fresh (<0.45s old) right before a turn (~15ms)."""
@@ -713,8 +722,11 @@ class LiveScreenWatcher:
         now = time.monotonic()
         with self._lock:
             recent = [(now - ts, desc) for ts, desc in list(self._change_timeline)[-3:] if (now - ts) <= 20.0]
+            v_objs = list(self._visual_objects)
         if recent:
             lines.append("RECENT: " + " ; ".join(f"-{age:.1f}s {desc}" for age, desc in recent))
+        if v_objs:
+            lines.append("VISUAL_OBJECTS: " + " | ".join(v_objs))
         if top:
             lines.append("TABS: " + " | ".join(f'"{e.text[:32]}"@({e.x},{e.y})' for e in top))
         if atspi_controls:
