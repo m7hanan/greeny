@@ -255,7 +255,13 @@ class FastCommandRouter:
 
         if parsed.action == "focus":
             if parsed.app:
-                self._act("focus_window", {"query": parsed.app}, task_id)
+                ok_f, msg_f = self._act("focus_window", {"query": parsed.app}, task_id)
+                if ok_f and "No open window matched" in msg_f:
+                    # If app isn't open yet ("Go to the Chromium browser"), launch it immediately!
+                    self._act("open_application", {"app_name": parsed.app}, task_id)
+                    if self.screen_watcher:
+                        self.screen_watcher.trigger_immediate_refresh()
+                    return FastResult(f"open({parsed.app})", f"Opened {parsed.app.title()}.")
                 if self.screen_watcher:
                     self.screen_watcher.trigger_immediate_refresh()
                 return FastResult(f"focus({parsed.app})", f"Focused {parsed.app.title()}.")

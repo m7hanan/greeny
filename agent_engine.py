@@ -482,9 +482,10 @@ class GreenyAgentOrchestrator:
 
         self._emit("status", "⚡ Antigravity thinking...")
 
-        # Compact shortlist of ONLY relevant screen elements + revision (cuts prompt tokens!)
+        # Guarantee live_screen_fast.jpg is <0.45s fresh right as the user finishes speaking (~12ms!)
         if self.screen_watcher:
-            live_ctx = self.screen_watcher.format_prompt_context(query_hint=user_text, max_items=38) + "\n"
+            await asyncio.to_thread(self.screen_watcher.ensure_fresh_frame, 0.45)
+            live_ctx = self.screen_watcher.format_prompt_context(query_hint=user_text, max_items=44) + "\n"
         else:
             active = await asyncio.to_thread(self.desktop.get_active_window_title)
             live_ctx = f"[Active: {active} | Image: {LIVE_SCREEN_JPG}]\n"

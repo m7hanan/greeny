@@ -205,3 +205,63 @@ def test_execution_controller_stop_watermark_and_revision():
 def test_model_tier_effort_conflict_regex():
     for model in ("gemini-4-hydrogen-low", "gemini-4-neon-high", "claude-sonnet-5-5-low"):
         assert re.search(r"-(low|medium|high|xhigh)$", model, flags=re.IGNORECASE)
+
+
+def test_v11_natural_english_tab_and_go_to_fast_routing():
+    p1 = parse_command_grammar("Select the Tab, YouTube.")
+    assert p1.action == "click" and p1.target == "youtube" and p1.zone_hint == "top_tabs"
+
+    p2 = parse_command_grammar("Switch to YouTube tab")
+    assert p2.action == "click" and p2.target == "youtube" and p2.zone_hint == "top_tabs"
+
+    p3 = parse_command_grammar("Go to the Chromium Browser.")
+    assert p3.action == "focus" and p3.app == "chromium"
+
+    # FastRouter auto-launches Chromium when "Go to the Chromium browser" finds no open window
+    desktop = MagicMock()
+    actor = MagicMock()
+    actor.execute_action.side_effect = [
+        {"ok": True, "result": "No open window matched 'chromium'."},
+        {"ok": True, "result": "Launched browser (chromium)."},
+    ]
+    router = FastCommandRouter(desktop=desktop, config=GreenyConfig(), actor=actor)
+    res = router.try_handle("Go to the Chromium Browser.")
+    assert res is not None and res.action_label == "open(chromium)"
+    assert [c.args[0] for c in actor.execute_action.call_args_list] == ["focus_window", "open_application"]
+
+
+def test_v11_scaled_fast_ruler_and_small_popup_diff():
+    import numpy as np
+    from PIL import Image
+    from screen_watcher import RULER_PAD, LiveScreenWatcher, draw_non_blocking_ruler
+
+    small = Image.new("RGB", (1280, 720), (20, 25, 35))
+    ruled = draw_non_blocking_ruler(small, cursor_x=960, cursor_y=540, real_w=1920, real_h=1080)
+    assert ruled.size == (1280 + RULER_PAD, 720 + RULER_PAD)
+
+    t1 = np.zeros((90, 160, 3), dtype=np.int16)
+    t2 = t1.copy()
+    t2[20:35, 130:150] = 200  # 300 changed pixels (~2% dropdown menu)
+    dirty, cnt = LiveScreenWatcher._compute_dirty_rect(t1, t2, 1920, 1080, min_pixels=115)
+    assert dirty is not None and cnt == 300
+
+
+def test_v11_local_hsv_popup_color_swatch_detector():
+    from PIL import Image, ImageDraw
+    from desktop_control import LinuxDesktopController
+
+    img = Image.new("RGB", (1920, 1080), (30, 30, 35))
+    draw = ImageDraw.Draw(img)
+    # Draw simulated LibreOffice color swatches inside popup (1650..1900, 260..500)
+    draw.rectangle([(1680, 300), (1730, 350)], fill=(230, 30, 30))   # red center ~(1705, 325)
+    draw.rectangle([(1810, 400), (1860, 450)], fill=(30, 210, 60))   # green center ~(1835, 425)
+    draw.rectangle([(1750, 300), (1800, 350)], fill=(30, 90, 235))   # blue center ~(1775, 325)
+
+    colors = LinuxDesktopController.detect_vivid_colors_in_region(img, (1650, 260, 1900, 500))
+    cmap = {c.split("@")[0]: c for c in colors}
+    assert "green" in cmap and "red" in cmap and "blue" in cmap
+    # Verify green swatch median lands right inside (1810..1860, 400..450)
+    gx, gy = map(int, cmap["green"].split("@(")[1].rstrip(")").split(","))
+    assert 1810 <= gx <= 1860 and 400 <= gy <= 450
+
+

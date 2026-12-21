@@ -269,6 +269,160 @@ class LinuxDesktopController:
             result["mime_type"] = "image/jpeg"
         return result
 
+    def capture_fast_inline_jpeg(
+        self,
+        region: tuple[int, int, int, int] | None = None,
+        max_width: int = 1280,
+        quality: int = 78,
+    ) -> dict[str, Any]:
+        """Ultra-fast (~45ms, ~55KB) 1280p JPEG with exact real-screen coordinate ruler for inline MCP Vision!"""
+        self._check_abort()
+        with mss.MSS() as sct:
+            mon = sct.monitors[1]
+            screen_w, screen_h = int(mon["width"]), int(mon["height"])
+            if region:
+                rx, ry, rw, rh = region
+                left = max(0, int(rx))
+                top = max(0, int(ry))
+                grab_rect = {
+                    "left": left,
+                    "top": top,
+                    "width": max(50, min(int(rw), screen_w - left)),
+                    "height": max(50, min(int(rh), screen_h - top)),
+                }
+                origin_x, origin_y = grab_rect["left"], grab_rect["top"]
+            else:
+                grab_rect = mon
+                origin_x, origin_y = 0, 0
+            shot = sct.grab(grab_rect)
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+        from screen_watcher import LIVE_SCREEN_FAST_JPG, draw_non_blocking_ruler
+
+        cur_x, cur_y = self.get_cursor_position()
+        if region:
+            vis = self._annotate_screenshot(
+                img,
+                origin_x=origin_x,
+                origin_y=origin_y,
+                orig_w=img.size[0],
+                orig_h=img.size[1],
+                scale=1.0,
+                cursor_x=cur_x,
+                cursor_y=cur_y,
+            )
+        else:
+            if screen_w > max_width:
+                fh = max(1, int(round(screen_h * (max_width / float(screen_w)))))
+                small = img.resize((max_width, fh), Image.Resampling.BILINEAR)
+            else:
+                small = img
+            vis = draw_non_blocking_ruler(small, cur_x, cur_y, real_w=screen_w, real_h=screen_h)
+
+        buf = io.BytesIO()
+        vis.save(buf, format="JPEG", quality=quality)
+        jpg_bytes = buf.getvalue()
+        if not region:
+            tmp = SCREENSHOT_DIR / ".live_screen_fast_cap_tmp.jpg"
+            tmp.write_bytes(jpg_bytes)
+            tmp.replace(LIVE_SCREEN_FAST_JPG)
+
+        active_win = self.get_active_window_title() or "Unknown"
+        return {
+            "image_base64": base64.b64encode(jpg_bytes).decode("ascii"),
+            "mime_type": "image/jpeg",
+            "image_path": str(LIVE_SCREEN_FAST_JPG),
+            "screen_width": screen_w,
+            "screen_height": screen_h,
+            "cursor_x": cur_x,
+            "cursor_y": cur_y,
+            "active_window": active_win,
+        }
+
+    def grab_thumb(self):
+        """Capture a 160x90 int16 RGB thumbnail for instant delta detection (~4ms)."""
+        import numpy as np
+
+        with mss.MSS() as sct:
+            mon = sct.monitors[1]
+            s = sct.grab(mon)
+            img = Image.frombytes("RGB", s.size, s.bgra, "raw", "BGRX")
+        return np.array(img.resize((160, 90), Image.Resampling.NEAREST), dtype=np.int16), int(mon["width"]), int(mon["height"])
+
+    @staticmethod
+    def detect_vivid_colors_in_region(
+        img: Image.Image,
+        region: tuple[int, int, int, int],
+    ) -> list[str]:
+        """Detect vivid color swatch centers (green, red, blue, yellow, etc.) in a changed popup/palette (~10ms)."""
+        import numpy as np
+
+        x1, y1, x2, y2 = region
+        crop = img.crop((x1, y1, x2, y2))
+        cw, ch = crop.size
+        if cw < 24 or ch < 24:
+            return []
+        # Downsample crop slightly for <10ms vectorized HSV analysis
+        scale = max(1.0, max(cw, ch) / 220.0)
+        sw = max(1, int(cw / scale))
+        sh = max(1, int(ch / scale))
+        hsv = np.array(crop.resize((sw, sh), Image.Resampling.NEAREST).convert("HSV"), dtype=np.uint8)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+        # Pillow HSV uses H in [0..255] (0=red, 42=yellow, 85=green, 128=cyan, 170=blue, 213=magenta)
+        vivid = (s_ch >= 110) & (v_ch >= 75)
+        ranges = [
+            ("red", ((h_ch <= 10) | (h_ch >= 242)) & vivid),
+            ("orange", (h_ch >= 11) & (h_ch <= 28) & vivid),
+            ("yellow", (h_ch >= 29) & (h_ch <= 50) & vivid),
+            ("green", (h_ch >= 55) & (h_ch <= 110) & vivid),
+            ("cyan", (h_ch >= 111) & (h_ch <= 145) & vivid),
+            ("blue", (h_ch >= 146) & (h_ch <= 188) & vivid),
+            ("purple", (h_ch >= 189) & (h_ch <= 228) & vivid),
+            ("pink", (h_ch >= 229) & (h_ch <= 241) & vivid),
+        ]
+        found: list[str] = []
+        min_px = max(12, int((sw * sh) * 0.004))
+        for cname, mask in ranges:
+            ys, xs = np.where(mask)
+            if len(xs) >= min_px:
+                # Pick median pixel to stay dead-center inside the swatch cluster
+                cx = int(x1 + float(np.median(xs)) * scale)
+                cy = int(y1 + float(np.median(ys)) * scale)
+                found.append(f"{cname}@({cx},{cy})")
+        return found
+
+    def wait_for_screen_change(self, timeout: float = 3.0, settle_sec: float = 0.25) -> str:
+        """Dynamically wait until screen pixels visibly change & settle (kills slow blind sleeps!)."""
+        import numpy as np
+
+        self._check_abort()
+        cap_timeout = max(0.3, min(float(timeout), 6.0))
+        t0 = time.monotonic()
+        with mss.MSS() as sct:
+            mon = sct.monitors[1]
+            s0 = sct.grab(mon)
+            base = np.array(
+                Image.frombytes("RGB", s0.size, s0.bgra, "raw", "BGRX").resize((160, 90), Image.Resampling.NEAREST),
+                dtype=np.int16,
+            )
+            changed = False
+            while (time.monotonic() - t0) < cap_timeout:
+                self._check_abort()
+                time.sleep(0.12)
+                s1 = sct.grab(mon)
+                cur = np.array(
+                    Image.frombytes("RGB", s1.size, s1.bgra, "raw", "BGRX").resize((160, 90), Image.Resampling.NEAREST),
+                    dtype=np.int16,
+                )
+                diff_px = int(np.sum(np.mean(np.abs(cur - base), axis=2) > 20.0))
+                if diff_px >= 140:  # ~1% of screen changed (dropdown/menu/page loaded!)
+                    changed = True
+                    time.sleep(min(0.4, settle_sec))
+                    break
+        dt = time.monotonic() - t0
+        return f"Screen updated in {dt:.2f}s." if changed else f"Waited {dt:.2f}s (no major pixel change)."
+
     def _annotate_screenshot(
         self,
         img: Image.Image,
@@ -514,6 +668,8 @@ class LinuxDesktopController:
                 logs.append(self.press_hotkey(list(step.get("keys", []))))
             elif op == "wait":
                 logs.append(self.wait_seconds(float(step.get("sec", 0.5))))
+            elif op == "wait_for_change":
+                logs.append(self.wait_for_screen_change(timeout=float(step.get("timeout", 3.0))))
             else:
                 logs.append(f"Skipped unknown op '{op}'.")
         return logs

@@ -323,40 +323,40 @@ def parse_command_grammar(raw_text: str) -> ParsedIntent:
             )
             cleaned = cleaned_no_loc
         cleaned = re.sub(
-            r"\b(please|left|right|double|click|select|press|pannu|panno|panna|on|the|la|le|irukura|irukure|antha|intha|tab|button)\b",
+            r"\b(please|left|right|double|click|select|press|pannu|panno|panna|on|the|a|an|to|la|le|irukura|irukure|antha|intha|tabs?|button)\b",
             " ",
             cleaned,
         )
-        cleaned = re.sub(r"(?:க்ளிக்|கிளிக்|டபுள்|ரைட்|பண்ணு|டேப்)", " ", cleaned)
+        cleaned = re.sub(r"(?:க்ளிக்|கிளிக்|டபுள்|ரைட்|பண்ணு|டேப்ஸ்|டேப்)", " ", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if cleaned and cleaned not in ("it", "here", "there", "that", "this"):
             intent.target = cleaned
             if intent.app and intent.target == intent.app:
-                intent.app = ""  # Target button itself (e.g., 'Settings'), not another window!
+                intent.app = ""  # Target button/tab itself (e.g., 'Settings' or 'YouTube'), not another window!
         # Note: Clicks require final confirmation (never fire speculatively on partial!)
         intent.is_complete_reversible = bool(re.search(r"(?:pannu|panno|பண்ணு)$", low))
         return intent
 
-    # 13. Partial target extraction even BEFORE user says "click pannu" (e.g. "Chrome-la Plugins tab")
+    # 13. Partial target extraction even BEFORE user says "click pannu" (e.g. "Chrome-la Plugins tab", "Switch to YouTube tab")
     if intent.zone_hint == "top_tabs" and not any(w in low for w in ("new", "close", "puthu", "புது", "மூடு", "க்ளோஸ்", "குளோஸ்")):
         cleaned = low
-        if intent.app:
+        if intent.app and intent.app not in ("youtube", "gmail", "github", "chatgpt", "maps", "google", "whatsapp"):
             cleaned = re.sub(rf"\b{re.escape(intent.app)}[\-\s]*(?:la|le|in|on)?\b", " ", cleaned)
-        cleaned = re.sub(r"\b(tabs?|po|ku|open|switch|pannu|show|the|la|le)\b", " ", cleaned)
+        cleaned = re.sub(r"\b(tabs?|po|ku|open|switch|go|to|the|a|an|pannu|show|la|le)\b", " ", cleaned)
         cleaned = re.sub(r"(?:டேப்ஸ்|டேப்|திற|பண்ணு)", " ", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if cleaned:
             intent.target = cleaned
-            if any(w in low for w in ("open", "switch", "po", "திற", "ஓபன்", "ஓப்பன்")):
+            if any(w in low for w in ("open", "switch", "go to", "po", "திற", "ஓபன்", "ஓப்பன்")):
                 intent.action = "click"
         return intent
 
-    # 14. Direct Open / Focus / Close App or Window
+    # 14. Direct Open / Focus / Close App or Window (also handles "Go to the Chromium browser"!)
     if any(w in low for w in ("open", "launch", "start", "திற", "ஓபன்", "ஓப்பன்")) and intent.app:
         intent.action = "open"
         intent.is_complete_reversible = True
         return intent
-    if any(w in low for w in ("switch", "focus", "show", "காட்டு", "மாத்து")):
+    if any(w in low for w in ("switch", "focus", "show", "go to", "காட்டு", "மாத்து")):
         intent.action = "focus"
         intent.is_complete_reversible = True
         return intent

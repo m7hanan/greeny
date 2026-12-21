@@ -264,7 +264,12 @@ class ExecutionController:
                     logs.append(str(self._dispatch_locked("press_hotkey", step, task_id, expected_window)))
                 elif sop == "wait":
                     logs.append(d.wait_seconds(float(step.get("sec", 0.4))))
+                elif sop == "wait_for_change":
+                    logs.append(d.wait_for_screen_change(timeout=float(step.get("timeout", 3.0))))
             return " | ".join(logs)
+
+        if op_l == "wait_for_screen_change":
+            return d.wait_for_screen_change(timeout=float(args.get("timeout", 3.0)), settle_sec=float(args.get("settle_sec", 0.25)))
 
         if op_l == "open_application":
             return d.open_application(str(args["app_name"]))

@@ -13,6 +13,7 @@ Features:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict, dataclass
 import difflib
 import json
@@ -29,7 +30,8 @@ from PIL import Image, ImageDraw, ImageFont
 from config import SCREENSHOT_DIR
 
 LIVE_SCREEN_JPG = SCREENSHOT_DIR / "live_screen.jpg"
-LIVE_SCREEN_PNG = LIVE_SCREEN_JPG  # Canonical live overview path (6.5ms JPEG q85, crisp 1948x1108!)
+LIVE_SCREEN_FAST_JPG = SCREENSHOT_DIR / "live_screen_fast.jpg"  # Crisp 1280x720 + exact real-screen ruler (~55KB!)
+LIVE_SCREEN_PNG = LIVE_SCREEN_JPG
 LIVE_MAP_JSON = SCREENSHOT_DIR / "live_screen_map.json"
 RULER_PAD = 28
 
@@ -71,33 +73,48 @@ def _get_ruler_font():
     return _FONT_CACHE
 
 
-def draw_non_blocking_ruler(img: Image.Image, cursor_x: int, cursor_y: int) -> Image.Image:
-    """Wrap full-res screenshot with outer 28px coordinate ruler (NEVER covers top tabs!)."""
+def draw_non_blocking_ruler(
+    img: Image.Image,
+    cursor_x: int,
+    cursor_y: int,
+    real_w: int | None = None,
+    real_h: int | None = None,
+) -> Image.Image:
+    """Wrap screenshot with outer 28px coordinate ruler labeled in EXACT real screen pixels (0..real_w x 0..real_h)."""
     w, h = img.size
+    rw = real_w or w
+    rh = real_h or h
+    sx = w / max(1, rw)
+    sy = h / max(1, rh)
+
     canvas = Image.new("RGB", (w + RULER_PAD, h + RULER_PAD), (10, 15, 28))
     canvas.paste(img, (RULER_PAD, RULER_PAD))
     draw = ImageDraw.Draw(canvas)
     font = _get_ruler_font()
 
-    for rx in range(0, w + 1, 100):
-        px = RULER_PAD + rx
+    for rx in range(0, rw + 1, 100):
+        px = RULER_PAD + int(round(rx * sx))
+        if px >= canvas.width:
+            continue
         is_major = (rx % 200) == 0
         tick_h = 10 if is_major else 5
         draw.line([(px, RULER_PAD - tick_h), (px, RULER_PAD)], fill=(0, 235, 255), width=1)
-        if is_major and rx < w - 30:
+        if is_major and px < canvas.width - 30:
             draw.text((px + 3, 5), str(rx), fill=(56, 235, 255), font=font)
 
-    for ry in range(0, h + 1, 100):
-        py = RULER_PAD + ry
+    for ry in range(0, rh + 1, 100):
+        py = RULER_PAD + int(round(ry * sy))
+        if py >= canvas.height:
+            continue
         is_major = (ry % 200) == 0
         tick_w = 10 if is_major else 5
         draw.line([(RULER_PAD - tick_w, py), (RULER_PAD, py)], fill=(0, 235, 255), width=1)
-        if is_major and ry < h - 18:
+        if is_major and py < canvas.height - 18:
             draw.text((2, py + 2), str(ry), fill=(56, 235, 255), font=font)
 
-    # Red cursor marker
-    cx = RULER_PAD + cursor_x
-    cy = RULER_PAD + cursor_y
+    # Red cursor marker mapped cleanly to scaled image space
+    cx = RULER_PAD + int(round(cursor_x * sx))
+    cy = RULER_PAD + int(round(cursor_y * sy))
     if RULER_PAD <= cx < canvas.width and RULER_PAD <= cy < canvas.height:
         r = 10
         draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(255, 60, 80), width=2)
@@ -130,8 +147,10 @@ class LiveScreenWatcher:
         self._active_window: str = ""
         self._revision: int = 0
         self._last_scan_ts: float = 0.0
+        self._last_frame_ts: float = 0.0
         self._last_thumb: np.ndarray | None = None
         self._excluded_rects: list[tuple[int, int, int, int]] = []  # (x, y, w, h) of Greeny orb/halo
+        self._change_timeline: deque[tuple[float, str]] = deque(maxlen=6)
         self._running = False
 
     def set_excluded_rects(self, rects: list[tuple[int, int, int, int]]) -> None:
@@ -233,6 +252,7 @@ class LiveScreenWatcher:
 
     @staticmethod
     def _scan_atspi_elements(sw: int, sh: int) -> list[ScreenElement]:
+        """Deep active-window AT-SPI2 scan (depth <= 14) capturing toolbar buttons, icons, tabs, and menus."""
         out: list[ScreenElement] = []
         try:
             import gi
@@ -241,47 +261,88 @@ class LiveScreenWatcher:
             from gi.repository import Atspi
 
             desktop = Atspi.get_desktop(0)
-            target_roles = {"page tab", "push button", "menu item", "toggle button", "link", "entry", "tree item"}
+            target_roles = {
+                "page tab", "push button", "menu item", "toggle button", "link",
+                "entry", "combo box", "check box", "radio button", "tree item",
+                "list item", "spin button",
+            }
+            seen_coords: set[tuple[int, int]] = set()
 
-            def _walk(node, depth: int) -> None:
-                if depth > 6 or len(out) >= 70 or node is None:
+            def _is_showing(node) -> bool:
+                try:
+                    st = node.get_state_set()
+                    return st.contains(Atspi.StateType.SHOWING) and st.contains(Atspi.StateType.VISIBLE)
+                except Exception:
+                    return True
+
+            def _walk(node, depth: int, max_depth: int) -> None:
+                if depth > max_depth or len(out) >= 110 or node is None:
                     return
                 try:
+                    if depth >= 1 and not _is_showing(node):
+                        return
                     role = node.get_role_name()
                     name = (node.get_name() or "").strip()
-                    if role in target_roles and name and len(name) <= 80:
+                    if not name:
+                        desc = (node.get_description() or "").strip()
+                        if desc and len(desc) <= 50:
+                            name = desc
+                    if role in target_roles and name and len(name) <= 75:
                         comp = node.get_component_iface()
                         if comp:
                             rect = comp.get_extents(Atspi.CoordType.SCREEN)
-                            if rect.width >= 8 and rect.height >= 8 and 0 <= rect.x < sw and 0 <= rect.y < sh:
+                            if 6 <= rect.width <= sw and 6 <= rect.height <= sh and 0 <= rect.x < sw and 0 <= rect.y < sh:
                                 cx = int(rect.x + rect.width / 2)
                                 cy = int(rect.y + rect.height / 2)
-                                out.append(
-                                    ScreenElement(
-                                        text=name,
-                                        x=cx,
-                                        y=cy,
-                                        w=int(rect.width),
-                                        h=int(rect.height),
-                                        zone=_classify_zone(cx, cy, sw, sh),
-                                        score=1.0,
-                                        source="atspi",
+                                bucket = (cx // 12, cy // 10)
+                                if bucket not in seen_coords:
+                                    seen_coords.add(bucket)
+                                    out.append(
+                                        ScreenElement(
+                                            text=name,
+                                            x=cx,
+                                            y=cy,
+                                            w=int(rect.width),
+                                            h=int(rect.height),
+                                            zone=_classify_zone(cx, cy, sw, sh),
+                                            score=1.0,
+                                            source="atspi",
+                                        )
                                     )
-                                )
-                    cnt = min(node.get_child_count(), 24)
+                    cnt = min(node.get_child_count(), 48)
                     for idx in range(cnt):
-                        _walk(node.get_child_at_index(idx), depth + 1)
+                        _walk(node.get_child_at_index(idx), depth + 1, max_depth)
                 except Exception:
                     return
 
+            # Prioritize the ACTIVE foreground window deeply (depth <= 14) so LibreOffice/Chromium/GTK
+            # toolbar icons & dropdown menus are indexed with pixel-exact coordinates!
+            active_wins = []
+            other_apps = []
             for i in range(desktop.get_child_count()):
                 app = desktop.get_child_at_index(i)
                 if not app:
                     continue
                 aname = (app.get_name() or "").lower()
-                if any(skip in aname for skip in ("gsd-", "ibus", "evolution", "greeny")):
+                if any(skip in aname for skip in ("gsd-", "ibus", "evolution", "greeny", "gnome-shell", "xdg-")):
                     continue
-                _walk(app, 0)
+                found_active = False
+                for w_i in range(min(app.get_child_count(), 8)):
+                    win = app.get_child_at_index(w_i)
+                    try:
+                        if win and win.get_state_set().contains(Atspi.StateType.ACTIVE):
+                            active_wins.append(win)
+                            found_active = True
+                    except Exception:
+                        pass
+                if not found_active:
+                    other_apps.append(app)
+
+            for win in active_wins:
+                _walk(win, 0, 14)
+            if len(out) < 35:
+                for app in other_apps[:4]:
+                    _walk(app, 0, 6)
         except Exception:
             pass
         return out
@@ -335,11 +396,42 @@ class LiveScreenWatcher:
         return merged
 
     def _save_fast_jpg(self, img: Image.Image, cx: int, cy: int) -> None:
-        """6.5ms full-res JPEG q85 overview with outer 28px non-blocking ruler."""
-        ruled = draw_non_blocking_ruler(img, cx, cy)
+        """Write BOTH full-res 1920p overview AND ultra-fast 1280p ruled vision JPEG (~55KB)."""
+        sw, sh = img.size
+        ruled_full = draw_non_blocking_ruler(img, cx, cy, real_w=sw, real_h=sh)
         tmp = SCREENSHOT_DIR / ".live_screen_tmp.jpg"
-        ruled.save(tmp, format="JPEG", quality=85)
+        ruled_full.save(tmp, format="JPEG", quality=84)
         tmp.replace(LIVE_SCREEN_JPG)
+
+        if sw > 1280:
+            fast_h = max(1, int(round(sh * (1280.0 / sw))))
+            fast_img = img.resize((1280, fast_h), Image.Resampling.BILINEAR)
+        else:
+            fast_img = img
+        ruled_fast = draw_non_blocking_ruler(fast_img, cx, cy, real_w=sw, real_h=sh)
+        tmp_fast = SCREENSHOT_DIR / ".live_screen_fast_tmp.jpg"
+        ruled_fast.save(tmp_fast, format="JPEG", quality=78)
+        tmp_fast.replace(LIVE_SCREEN_FAST_JPG)
+        self._last_frame_ts = time.monotonic()
+
+    def ensure_fresh_frame(self, max_age_sec: float = 0.45) -> Path:
+        """Guarantee live_screen_fast.jpg & live_screen.jpg are fresh (<0.45s old) right before a turn (~15ms)."""
+        if (time.monotonic() - self._last_frame_ts) <= max_age_sec and LIVE_SCREEN_FAST_JPG.exists():
+            return LIVE_SCREEN_FAST_JPG
+        try:
+            with mss.MSS() as sct:
+                mon = sct.monitors[1]
+                shot = sct.grab(mon)
+                img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            cx, cy = self._get_cursor_xy()
+            self._save_fast_jpg(img, cx, cy)
+        except Exception:
+            pass
+        return LIVE_SCREEN_FAST_JPG if LIVE_SCREEN_FAST_JPG.exists() else LIVE_SCREEN_JPG
+
+    def _record_change(self, desc: str) -> None:
+        with self._lock:
+            self._change_timeline.append((time.monotonic(), desc))
 
     def _bump_rev(self) -> int:
         if self.on_revision_bump:
@@ -475,25 +567,28 @@ class LiveScreenWatcher:
         curr_thumb: np.ndarray,
         sw: int,
         sh: int,
-    ) -> tuple[int, int, int, int] | None:
-        """Compute padded real-pixel dirty bounding box only on meaningful layout changes (>=6% screen)."""
-        diff_mask = np.mean(np.abs(curr_thumb - prev_thumb), axis=2) > 22.0
+        min_pixels: int = 240,
+    ) -> tuple[tuple[int, int, int, int] | None, int]:
+        """Compute padded real-pixel dirty bounding box & changed thumbnail pixel count."""
+        diff_mask = np.mean(np.abs(curr_thumb - prev_thumb), axis=2) > 20.0
         ys, xs = np.where(diff_mask)
-        # Require meaningful page/tab change (~6% of screen) so spinners/clocks/carets NEVER spin CPU!
-        if len(xs) < 850:
-            return None
+        n_changed = int(len(xs))
+        if n_changed < min_pixels:
+            return None, n_changed
         th, tw = curr_thumb.shape[:2]
         x1 = max(0, int(xs.min() * sw / tw) - 48)
         y1 = max(0, int(ys.min() * sh / th) - 36)
         x2 = min(sw, int((xs.max() + 1) * sw / tw) + 48)
         y2 = min(sh, int((ys.max() + 1) * sh / th) + 36)
-        return (x1, y1, x2, y2)
+        return (x1, y1, x2, y2), n_changed
 
     def _watch_loop(self) -> None:
-        """Event-driven ultra-low-CPU (<3% idle) screen watcher.
+        """Two-speed always-on live screen monitor (<3% idle CPU, zero stale screenshots!):
 
-        Refreshes immediately on X11 active-window switches or post-action hints; only runs
-        background diff check every 4s with a 6s OCR cooldown for major tab/page switches.
+        - Fast Track (every 350ms): 160x90 pixel diff -> writes fresh live_screen_fast.jpg (~12ms)
+          and logs rolling screen-change timeline whenever >=0.8% of screen changes (popups/menus!).
+        - Deep Track (cooldown 1.2s): runs dirty-rect regional OCR + deep active-window AT-SPI2
+          whenever >=1.8% changes, window switches, or an action triggers refresh.
         """
         with mss.MSS() as sct:
             try:
@@ -507,7 +602,7 @@ class LiveScreenWatcher:
 
             while not self._stop_event.is_set():
                 if self.should_defer_ocr and self.should_defer_ocr():
-                    self._stop_event.wait(0.15)
+                    self._stop_event.wait(0.12)
                     continue
 
                 forced = self._force_scan_event.is_set()
@@ -519,9 +614,10 @@ class LiveScreenWatcher:
                 win_switched = bool(cur_win and cur_win != last_win)
                 if win_switched:
                     last_win = cur_win
+                    self._record_change(f"Switched window -> {cur_win[:42]}")
 
                 now = time.monotonic()
-                should_check_diff = ((now - last_diff_ts) >= 4.0) and ((now - last_ocr_ts) >= 6.0)
+                should_check_diff = (now - last_diff_ts) >= 0.35
 
                 if forced or win_switched or should_check_diff:
                     last_diff_ts = now
@@ -538,20 +634,28 @@ class LiveScreenWatcher:
                             self.scan_once(save_image=True, dirty_rect=None, sct=sct)
                             last_ocr_ts = time.monotonic()
                         else:
-                            dirty = self._compute_dirty_rect(self._last_thumb, thumb, sw, sh)
+                            # Fast frame update on small UI changes (>=115 thumb px = ~0.8% -> menus/dropdowns/shapes!)
+                            dirty, n_changed = self._compute_dirty_rect(self._last_thumb, thumb, sw, sh, min_pixels=115)
                             if dirty is not None:
                                 self._last_thumb = thumb
                                 dx1, dy1, dx2, dy2 = dirty
-                                area_ratio = ((dx2 - dx1) * (dy2 - dy1)) / max(1, sw * sh)
-                                if area_ratio < 0.45:
-                                    self.scan_once(save_image=True, dirty_rect=dirty, sct=sct)
-                                else:
-                                    self.scan_once(save_image=True, dirty_rect=None, sct=sct)
-                                last_ocr_ts = time.monotonic()
+                                cx, cy = self._get_cursor_xy()
+                                self._save_fast_jpg(img, cx, cy)
+                                self._bump_rev()
+                                self._record_change(f"UI changed ({dx1},{dy1})-({dx2},{dy2}) in {cur_win[:30]}")
+
+                                # Run regional OCR + deep AT-SPI2 if >=1.8% changed and 1.2s cooldown elapsed
+                                if n_changed >= 260 and (now - last_ocr_ts) >= 1.2:
+                                    area_ratio = ((dx2 - dx1) * (dy2 - dy1)) / max(1, sw * sh)
+                                    if area_ratio < 0.48:
+                                        self.scan_once(save_image=False, dirty_rect=dirty, sct=sct)
+                                    else:
+                                        self.scan_once(save_image=False, dirty_rect=None, sct=sct)
+                                    last_ocr_ts = time.monotonic()
                     except Exception:
                         pass
 
-                self._stop_event.wait(0.20)
+                self._stop_event.wait(0.15)
 
     # ------------------------------------------------------------------
     # Zero-Latency RAM Queries (Used by Predictor, FastRouter, Whisper, & Antigravity)
@@ -579,8 +683,8 @@ class LiveScreenWatcher:
                 "elements": list(self._elements),
             }
 
-    def format_prompt_context(self, query_hint: str = "", max_items: int = 38) -> str:
-        """Compact shortlist of relevant visible UI elements + revision (keeps prompt lean)."""
+    def format_prompt_context(self, query_hint: str = "", max_items: int = 44) -> str:
+        """Compact shortlist of live visible UI elements, AT-SPI2 controls, & recent screen changes."""
         snap = self.get_snapshot()
         elems: list[ScreenElement] = snap["elements"]
         if not elems and LIVE_MAP_JSON.exists():
@@ -590,21 +694,31 @@ class LiveScreenWatcher:
             except Exception:
                 elems = []
 
-        # Prioritize top tabs + sidebar + query-relevant elements (compact token footprint!)
+        # Prioritize top tabs + AT-SPI2 toolbar/controls + sidebar + query-relevant elements
         top = [e for e in elems if e.zone == "top_tabs"][:14]
-        side = [e for e in elems if e.zone == "left_sidebar"][:12]
-        rest_pool = [e for e in elems if e.zone not in ("top_tabs", "left_sidebar")]
+        atspi_controls = [e for e in elems if e.source == "atspi" and e not in top][:14]
+        side = [e for e in elems if e.zone == "left_sidebar" and e not in atspi_controls][:10]
+        picked = set(id(e) for e in top + atspi_controls + side)
+        rest_pool = [e for e in elems if id(e) not in picked]
         if query_hint:
             q_words = [w for w in query_hint.lower().split() if len(w) >= 3]
             rest_pool.sort(key=lambda e: -sum(1 for w in q_words if w in e.text.lower()))
-        rest = rest_pool[: max(8, max_items - len(top) - len(side))]
+        rest = rest_pool[: max(8, max_items - len(picked))]
 
+        fast_path = LIVE_SCREEN_FAST_JPG if LIVE_SCREEN_FAST_JPG.exists() else LIVE_SCREEN_JPG
         lines = [
             f"[LIVE SCREEN rev={snap['screen_revision']} {snap['screen_width']}x{snap['screen_height']} "
-            f"| Active: {snap['active_window']} | Image: {LIVE_SCREEN_JPG} (ruler_pad={RULER_PAD}px)]"
+            f"| Active: {snap['active_window']} | FastImage: {fast_path} | FullImage: {LIVE_SCREEN_JPG} (ruler_pad={RULER_PAD}px)]"
         ]
+        now = time.monotonic()
+        with self._lock:
+            recent = [(now - ts, desc) for ts, desc in list(self._change_timeline)[-3:] if (now - ts) <= 20.0]
+        if recent:
+            lines.append("RECENT: " + " ; ".join(f"-{age:.1f}s {desc}" for age, desc in recent))
         if top:
             lines.append("TABS: " + " | ".join(f'"{e.text[:32]}"@({e.x},{e.y})' for e in top))
+        if atspi_controls:
+            lines.append("CONTROLS: " + " | ".join(f'"{e.text[:32]}"@({e.x},{e.y})' for e in atspi_controls))
         if side:
             lines.append("SIDEBAR: " + " | ".join(f'"{e.text[:32]}"@({e.x},{e.y})' for e in side))
         if rest:

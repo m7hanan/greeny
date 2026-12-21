@@ -16,7 +16,7 @@ from mcp.types import CallToolResult, TextContent
 from config import GreenyConfig
 from desktop_control import LinuxDesktopController
 from execution_controller import rpc_execute_on_actor
-from screen_watcher import LIVE_MAP_JSON, LIVE_SCREEN_JPG, LiveScreenWatcher
+from screen_watcher import LIVE_MAP_JSON, LIVE_SCREEN_FAST_JPG, LIVE_SCREEN_JPG, LiveScreenWatcher
 
 config = GreenyConfig.load()
 desktop = LinuxDesktopController(config=config)
@@ -95,6 +95,64 @@ def click_element_by_text(
     return f"Matched '{el.text}' ({el.zone}) -> {res}"
 
 
+def _post_action_live_digest(
+    summary_text: str,
+    before_thumb=None,
+    region: tuple[int, int, int, int] | None = None,
+) -> CallToolResult:
+    """Fast local delta perception after an action: saves fresh FastImage + runs regional OCR & HSV color detection!
+
+    Returns exact newly-appeared clickable text/button coordinates AND vivid popup color swatches directly
+    in TextContent (~220ms local CPU) so the AI often acts on Turn 2 with ZERO extra read_file round-trips!
+    """
+    try:
+        cap = desktop.capture_fast_inline_jpeg(region=region)
+        sw, sh = cap["screen_width"], cap["screen_height"]
+        parts = [
+            summary_text,
+            f"[Active: {cap['active_window']} | Cursor: ({cap['cursor_x']},{cap['cursor_y']}) | FastImage: {LIVE_SCREEN_FAST_JPG} (1280p ruled, exact 0..{sw}x0..{sh})]",
+        ]
+
+        # Compute exact changed bounding box if before_thumb was provided
+        dirty_rect = region
+        if dirty_rect is None and before_thumb is not None:
+            after_thumb, _, _ = desktop.grab_thumb()
+            dirty_rect, _n = LiveScreenWatcher._compute_dirty_rect(before_thumb, after_thumb, sw, sh, min_pixels=100)
+
+        if dirty_rect is not None:
+            x1, y1, x2, y2 = dirty_rect
+            parts.append(f"CHANGED_REGION: ({x1},{y1})-({x2},{y2})")
+            area_ratio = ((x2 - x1) * (y2 - y1)) / max(1, sw * sh)
+            # Fast regional OCR on newly appeared menu/results (~180-300ms)
+            elems = _local_watcher.scan_once(save_image=False, dirty_rect=dirty_rect if area_ratio < 0.6 else None)
+            in_region = [e for e in elems if (x1 - 20) <= e.x <= (x2 + 20) and (y1 - 20) <= e.y <= (y2 + 20)][:22]
+            if in_region:
+                parts.append("NEW_ELEMENTS: " + " | ".join(f'"{e.text[:34]}"@({e.x},{e.y})' for e in in_region))
+            # If a popup/palette/toolbar appeared (<45% screen), also detect vivid color swatch coordinates (~10ms!)
+            if area_ratio < 0.45:
+                import mss
+                from PIL import Image
+
+                with mss.MSS() as sct:
+                    shot = sct.grab(sct.monitors[1])
+                    full_img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                colors = desktop.detect_vivid_colors_in_region(full_img, dirty_rect)
+                if colors:
+                    parts.append("POPUP_COLORS: " + ", ".join(colors))
+        else:
+            # Refresh full screen map lightly if no delta baseline was given
+            snap = _local_watcher.get_snapshot()
+            if snap["age_sec"] > 2.5 or not snap["elements"]:
+                _local_watcher.scan_once(save_image=False)
+            top_els = _local_watcher.get_snapshot()["elements"][:20]
+            if top_els:
+                parts.append("VISIBLE: " + " | ".join(f'"{e.text[:30]}"@({e.x},{e.y})' for e in top_els))
+
+        return CallToolResult(content=[TextContent(type="text", text="\n".join(parts))])
+    except Exception:
+        return CallToolResult(content=[TextContent(type="text", text=summary_text)])
+
+
 @mcp.tool()
 def take_screenshot(
     with_grid: bool = True,
@@ -103,46 +161,47 @@ def take_screenshot(
     region_w: int | None = None,
     region_h: int | None = None,
 ) -> CallToolResult:
-    """Save crisp full-res 1920x1080 JPEG with outer 28px ruler. Call view_file on returned image_path to see pixels."""
+    """Capture fresh ruled FastImage (1280p) + FullImage (1920p) and return updated visible elements."""
     region = None
     if None not in (region_x, region_y, region_w, region_h):
         region = (int(region_x), int(region_y), int(region_w), int(region_h))  # type: ignore[arg-type]
-    info = desktop.capture_screen(with_grid=with_grid, region=region, include_base64=False)
-    return CallToolResult(content=[TextContent(type="text", text=json.dumps(info, ensure_ascii=False))])
+    if region is None:
+        desktop.capture_screen(with_grid=with_grid, include_base64=False)
+    return _post_action_live_digest(f"Live screen captured. FullImage: {LIVE_SCREEN_JPG}", region=region)
 
 
 @mcp.tool()
 def perform_gui_actions(
     actions: list[dict[str, Any]],
     verify_screenshot: bool = True,
-    wait_after: float = 0.35,
-) -> str:
-    """Execute a choreographed batch of smooth cursor & keyboard actions through the single authoritative actor."""
+    wait_after: float = 0.25,
+) -> CallToolResult:
+    """Execute a choreographed batch of smooth cursor & keyboard actions and return newly appeared elements + popup colors!"""
+    before_thumb = desktop.grab_thumb()[0] if verify_screenshot else None
     summary = _act(
         "perform_gui_actions",
         {"actions": actions},
         fallback_fn=lambda: " | ".join(desktop.perform_gui_actions(actions)),
     )
     if verify_screenshot and not summary.startswith("BLOCKED:"):
-        time.sleep(max(0.08, min(float(wait_after), 2.0)))
-        info = desktop.capture_screen(with_grid=True, include_base64=False)
-        return f"{summary}\nUpdated screenshot: {info['image_path']} (Active: {info['active_window']})."
-    return summary
+        time.sleep(max(0.06, min(float(wait_after), 1.5)))
+        return _post_action_live_digest(summary, before_thumb=before_thumb)
+    return CallToolResult(content=[TextContent(type="text", text=summary)])
 
 
 @mcp.tool()
-def click_and_check(x: int, y: int, button: str = "left", clicks: int = 1, wait_after: float = 0.35) -> str:
-    """Glide cursor to (x, y), click via single actor, and save fresh screenshot."""
+def click_and_check(x: int, y: int, button: str = "left", clicks: int = 1, wait_after: float = 0.25) -> CallToolResult:
+    """Glide cursor to (x, y), click via single actor, and return newly appeared elements + popup colors!"""
+    before_thumb = desktop.grab_thumb()[0]
     msg = _act(
         "mouse_click",
         {"x": x, "y": y, "button": button, "clicks": clicks},
         fallback_fn=lambda: desktop.mouse_click(x=x, y=y, button=button, clicks=clicks),
     )
     if msg.startswith("BLOCKED:"):
-        return msg
-    time.sleep(max(0.08, min(float(wait_after), 2.0)))
-    info = desktop.capture_screen(with_grid=True, include_base64=False)
-    return f"{msg}\nUpdated screenshot: {info['image_path']} (Active: {info['active_window']})."
+        return CallToolResult(content=[TextContent(type="text", text=msg)])
+    time.sleep(max(0.06, min(float(wait_after), 1.5)))
+    return _post_action_live_digest(msg, before_thumb=before_thumb)
 
 
 @mcp.tool()
@@ -221,13 +280,37 @@ def open_application(app_name: str) -> str:
 
 
 @mcp.tool()
-def open_url(url: str) -> str:
-    return _act("open_url", {"url": url}, fallback_fn=lambda: desktop.open_url(url=url))
+def open_url(url: str, wait_for_load: bool = True) -> CallToolResult:
+    """Open URL in browser, wait dynamically for the page to render, and return newly appeared page elements!"""
+    before_thumb = desktop.grab_thumb()[0] if wait_for_load else None
+    msg = _act("open_url", {"url": url}, fallback_fn=lambda: desktop.open_url(url=url))
+    if wait_for_load and not msg.startswith("BLOCKED:"):
+        wmsg = _act(
+            "wait_for_screen_change",
+            {"timeout": 3.0, "settle_sec": 0.45},
+            fallback_fn=lambda: desktop.wait_for_screen_change(timeout=3.0, settle_sec=0.45),
+        )
+        return _post_action_live_digest(f"{msg} | {wmsg}", before_thumb=before_thumb)
+    return CallToolResult(content=[TextContent(type="text", text=msg)])
 
 
 @mcp.tool()
-def search_web_in_browser(query: str, site: str = "google") -> str:
-    return _act("search_web_in_browser", {"query": query, "site": site}, fallback_fn=lambda: desktop.search_web_in_browser(query=query, site=site))
+def search_web_in_browser(query: str, site: str = "google", wait_for_load: bool = True) -> CallToolResult:
+    """Search Google or YouTube in browser, wait dynamically for results, and return clickable result coordinates!"""
+    before_thumb = desktop.grab_thumb()[0] if wait_for_load else None
+    msg = _act(
+        "search_web_in_browser",
+        {"query": query, "site": site},
+        fallback_fn=lambda: desktop.search_web_in_browser(query=query, site=site),
+    )
+    if wait_for_load and not msg.startswith("BLOCKED:"):
+        wmsg = _act(
+            "wait_for_screen_change",
+            {"timeout": 3.2, "settle_sec": 0.5},
+            fallback_fn=lambda: desktop.wait_for_screen_change(timeout=3.2, settle_sec=0.5),
+        )
+        return _post_action_live_digest(f"{msg} | {wmsg}", before_thumb=before_thumb)
+    return CallToolResult(content=[TextContent(type="text", text=msg)])
 
 
 @mcp.tool()
