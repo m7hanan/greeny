@@ -24,7 +24,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest numpy pillow psutil mss python-xlib
+          pip install pytest numpy pillow psutil mss python-xlib opencv-python-headless
 
       - name: Syntax check all Python modules
         run: |
